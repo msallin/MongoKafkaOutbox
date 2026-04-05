@@ -5,8 +5,10 @@ using MongoDB.Driver;
 public class OutboxWorker
 {
     private const string IdFieldName = "_id";
+    private const string OffsetFieldName = "offset";
 
-    private readonly Lazy<bool> _runs = new(() => false);
+    // 0 = not running, 1 = running. Used with Interlocked.CompareExchange for mutual exclusion.
+    private int _running;
 
     private readonly IMongoCollection<BsonDocument> _outboxCollection;
 
@@ -15,6 +17,10 @@ public class OutboxWorker
     private readonly FilterDefinition<BsonDocument> _outboxOffsetRecordFilter;
 
     private readonly BatchOffsetHolder _batchOffset = new();
+
+    // Holds the most recent offset we've observed (either committed or just processed).
+    // Used by GetLag() which may be called from another thread before any batch is committed.
+    private volatile BsonObjectId _latestOffset = BsonObjectId.Empty;
 
     public OutboxWorker(IMongoDatabase database, string outboxCollectionName, string outboxOffsetCollectionName)
     {
@@ -28,7 +34,7 @@ public class OutboxWorker
         Console.WriteLine("[INFO] Starting outbox worker");
 
         // Ensure mutual exclusion. This class isn't thread-safe by design.
-        if (_runs.Value)
+        if (Interlocked.CompareExchange(ref _running, 1, 0) != 0)
         {
             throw new InvalidOperationException("The outbox worker is already running.");
         }
@@ -51,7 +57,9 @@ public class OutboxWorker
 
                     // Always remember the last processed document.
                     // This will be committed on graceful shutdown or if the batch was processed.
-                    _batchOffset.Push(document[IdFieldName].AsObjectId);
+                    var processedId = document[IdFieldName].AsObjectId;
+                    _batchOffset.Push(processedId);
+                    _latestOffset = processedId;
                 }
 
                 Console.WriteLine($"[DEBUG] Processed documents: {(int)_batchOffset}, time taken: xy");
@@ -82,10 +90,11 @@ public class OutboxWorker
             }
 
             Console.WriteLine("[INFO] Stopped outbox worker");
+            Interlocked.Exchange(ref _running, 0);
         }
     }
-    
-    public Task<long> GetLag() => GetTail(CancellationToken.None, _batchOffset.Last());
+
+    public Task<long> GetLag() => GetTail(CancellationToken.None, _latestOffset);
 
     private async Task<IAsyncCursor<BsonDocument>> GetCursorFromLastPosition(CancellationToken cancellationToken)
     {
@@ -93,9 +102,9 @@ public class OutboxWorker
         // When the capped collection does not contain any records, the cursor is considered "dead".
         // This doesn't happen when there are documents but the query returns no direct results.
         // To prevent that we always insert a dummy document if the collection is empty.
-        // Notice that Count is efficient, it doesn't enumerate a capped collection but uses metadata.
-        long count = await _outboxCollection.CountDocumentsAsync(Builders<BsonDocument>.Filter.Empty,
-            cancellationToken: cancellationToken);
+        // EstimatedDocumentCount uses collection metadata and does not enumerate the capped
+        // collection, unlike CountDocuments which runs an aggregation.
+        long count = await _outboxCollection.EstimatedDocumentCountAsync(cancellationToken: cancellationToken);
         if (count == 0)
         {
             // This happens exactly one time in the lifetime of the capped collection.
@@ -113,38 +122,34 @@ public class OutboxWorker
         }
 
         BsonObjectId lastOffset = await GetLastCommitedOffset();
+        _latestOffset = lastOffset;
 
-        var docFound = await Exists(cancellationToken, lastOffset);
-        if (!docFound)
+        // No committed offset yet means we've never processed anything, so a missing doc is expected.
+        if (lastOffset != BsonObjectId.Empty)
         {
-            Console.WriteLine("[WARN] The document for the last offset was not found. That could mean data was lost.");
+            var docFound = await Exists(cancellationToken, lastOffset);
+            if (!docFound)
+            {
+                Console.WriteLine("[WARN] The document for the last offset was not found. That could mean data was lost.");
+            }
         }
 
         var lag = await GetTail(cancellationToken, lastOffset);
         Console.WriteLine($"[INFO] Starting lag: {lag}");
 
-        IAsyncCursor<BsonDocument>? cursor = null;
-        try
+        // Fetches the last commited offset or non (min key value) and creates a filter.
+        // The filter/offset is the _id which is a clustered index and an ordinal scale value.
+        // This the tailed cursor will quickly find where to continue from.
+        FilterDefinition<BsonDocument>? filter = Builders<BsonDocument>.Filter.Gt(IdFieldName, lastOffset);
+        FindOptions<BsonDocument> options = new()
         {
-            // Fetches the last commited offset or non (min key value) and creates a filter.
-            // The filter/offset is the _id which is a clustered index and an ordinal scale value.
-            // This the tailed cursor will quickly find where to continue from.
-            FilterDefinition<BsonDocument>? filter = Builders<BsonDocument>.Filter.Gt(IdFieldName, lastOffset);
-            FindOptions<BsonDocument> options = new()
-            {
-                CursorType = CursorType.TailableAwait, // Means it waits for new records when reaching the end of the collection
-                BatchSize = 100, // This is the max size not the min size, should be inline with what send
-                NoCursorTimeout = true, // Should not be terminated
-                MaxAwaitTime = TimeSpan.FromSeconds(10) // Wait until the cursor returns (also with empty values)
-            };
+            CursorType = CursorType.TailableAwait, // Means it waits for new records when reaching the end of the collection
+            BatchSize = 100, // This is the max size not the min size, should be inline with what send
+            NoCursorTimeout = true, // Should not be terminated
+            MaxAwaitTime = TimeSpan.FromSeconds(10) // Wait until the cursor returns (also with empty values)
+        };
 
-            return await _outboxCollection.FindAsync(filter, options, cancellationToken);
-        }
-        catch
-        {
-            cursor?.Dispose();
-            throw;
-        }
+        return await _outboxCollection.FindAsync(filter, options, cancellationToken);
     }
 
     private async Task<bool> Exists(CancellationToken cancellationToken, BsonObjectId lastOffset)
@@ -192,11 +197,15 @@ public class OutboxWorker
         // This is done by using the "_outboxOffsetRecordFilter" which does get this record by it's _id.
         // It is a clustered index which makes this operation very fast.
         // Then we add a filter that mitigates race conditions (that shouldn't happen but one never knows)
-        // By ensure we only overwrite/update when the offset to be written is equal or greater than the offset in the database.
-        Builders<BsonDocument>.Filter.And(_outboxOffsetRecordFilter, Builders<BsonDocument>.Filter.Gte(IdFieldName, "offset"));
-        
+        // By ensure we only overwrite/update when the offset to be written is strictly greater than the offset in the database.
+        // The "offset field doesn't exist" case is required so the upsert can insert the first document.
+        var raceConditionFilter = Builders<BsonDocument>.Filter.Or(
+            Builders<BsonDocument>.Filter.Exists(OffsetFieldName, false),
+            Builders<BsonDocument>.Filter.Lt(OffsetFieldName, offset));
+        var filter = Builders<BsonDocument>.Filter.And(_outboxOffsetRecordFilter, raceConditionFilter);
+
         var update = Builders<BsonDocument>.Update
-            .Set("offset", offset)
+            .Set(OffsetFieldName, offset)
             .Set("timestamp", DateTime.UtcNow)
             .Set("metadata", new BsonDocument
             {
@@ -206,10 +215,12 @@ public class OutboxWorker
 
         Console.WriteLine($"[DEBUG] Commiting offset {update}");
 
-        // We need no filter since there is only one document in this collection.
         // The first time we do that, there is no document, hence we do an Upsert.
-        UpdateResult result = await _outboxOffsetCollection.UpdateOneAsync(_outboxOffsetRecordFilter, update, new UpdateOptions { IsUpsert = true  });
-        if (result.ModifiedCount < 1)
+        UpdateResult result = await _outboxOffsetCollection.UpdateOneAsync(filter, update, new UpdateOptions { IsUpsert = true  });
+        // On a successful upsert-insert: MatchedCount=0, UpsertedId!=null.
+        // On a successful update: MatchedCount=1 (ModifiedCount may be 0 if the value didn't change).
+        // On a race-condition rejection: MatchedCount=0, UpsertedId==null.
+        if (result.MatchedCount == 0 && result.UpsertedId == null)
         {
             Console.WriteLine("[WARN] Offset not updated due to a race condition");
         }
