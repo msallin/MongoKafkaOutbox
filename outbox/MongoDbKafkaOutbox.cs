@@ -28,21 +28,22 @@ public class MongoDbKafkaOutbox : IOutbox
     {
         await Task.Delay(10); // Simulate some processing delay
         Console.WriteLine($"Processed record {record["_id"]}");
+        Interlocked.Increment(ref _processed);
     }
 
     public Task<long> GetLag() => _outboxWorker.GetLag(); // Expose this as metric
 
-    public Task Enqueue(BsonDocument record)
+    public async Task Enqueue(BsonDocument record)
     {
-        _enqueued++;
-        return _outboxCollection.InsertOneAsync(record);
+        await _outboxCollection.InsertOneAsync(record);
+        Interlocked.Increment(ref _enqueued);
     }
-    
+
     public Task StartProcessor(CancellationToken cancellationToken)
     {
-        _processed++;
         return _outboxWorker.RunAsync(cancellationToken, ProcessRecord);
     }
 
-    public long Length => _outboxCollection.CountDocuments(FilterDefinition<BsonDocument>.Empty); // Expose this as metric
+    // EstimatedDocumentCount uses metadata on capped collections (no full scan) unlike CountDocuments.
+    public long Length => _outboxCollection.EstimatedDocumentCount(); // Expose this as metric
 }
